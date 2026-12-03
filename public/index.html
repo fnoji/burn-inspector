@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>AI 生成焼け・色滲みインスペクター &amp; クレンザー</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-block">
+      <svg class="brand-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2" y="3" width="20" height="18" rx="4" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M12 3v18M5 9h5M5 13h5M5 17h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <circle cx="16.5" cy="12" r="2.5" fill="currentColor"/>
+      </svg>
+      <div>
+        <h1>AI 生成焼け・色滲みインスペクター</h1>
+        <p class="subtitle">完全ローカル完結（外部送信ゼロ）・無劣化PNGの色滲み可視化＆デバンディング除去</p>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <label class="file-input-wrap" for="file-upload">
+        <input type="file" id="file-upload" accept="image/png,image/jpeg,image/webp">
+      </label>
+    </div>
+  </header>
+
+  <div class="jpeg-warning" id="jpeg-warning" hidden role="status">
+    <strong>JPEG/非可逆圧縮画像を検出:</strong>
+    JPEGの4:2:0色差圧縮がかかっている場合、微細な横縞の色滲みが8×8ブロックノイズに潰れていることがあります。可能な限り生成直後の元PNGをご使用ください。
+  </div>
+
+  <main class="workspace-grid">
+    <section class="stage-column" aria-label="画像検査ビューア">
+      <div class="stage-toolbar">
+        <div class="mode-tabs" role="radiogroup" aria-label="表示モード切替">
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="levels" checked>
+            <span>① RGB個別レベル拡大（証拠用・無加工）</span>
+          </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="boost">
+            <span>② 自然色＋色滲み強調</span>
+          </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="map">
+            <span>③ 全身グレー正規化マップ</span>
+          </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="sine">
+            <span>④ サイン波バンディング検査</span>
+          </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="cleaned">
+            <span>⑤ 除去結果そのもの（1:1）</span>
+          </label>
+        </div>
+
+        <div class="source-switch">
+          <label class="toggle-chip" for="chk-inspect-cleaned">
+            <input type="checkbox" id="chk-inspect-cleaned" class="visually-hidden">
+            <span>除去後の画像を検出器にかける（消去確認）</span>
+          </label>
+          <label class="toggle-chip" for="chk-split-compare">
+            <input type="checkbox" id="chk-split-compare" class="visually-hidden" checked>
+            <span>左：元画像 ／ 右：現在のモード で分割比較</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="canvas-dropzone" id="dropzone">
+        <div class="empty-prompt" id="empty-prompt">
+          <p class="empty-title">ここに PNG 画像をドラッグ＆ドロップ、または <code>⌘V / Ctrl+V</code> で貼り付け</p>
+          <p class="empty-hint">画像上の気になる部位（肌・白いシャツ・髪・背景）をクリックすると、その色を基準に微細な横縞や色滲みを即座に炙り出します。</p>
+        </div>
+
+        <div class="viewport-frame" id="viewport-frame" hidden style="--split-pct: 50%;">
+          <div class="canvas-stack" id="canvas-stack">
+            <canvas id="canvas-main"></canvas>
+            <canvas id="canvas-orig-overlay"></canvas>
+            <div class="split-divider" id="split-divider" role="slider" tabindex="0"
+                 aria-label="前後比較の分割位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+              <span class="split-handle" aria-hidden="true">⇔</span>
+            </div>
+            <div class="probe-marker" id="probe-marker" hidden aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stage-footer">
+        <div class="zoom-bar" role="group" aria-label="表示倍率と操作ヒント">
+          <button type="button" class="btn subtle small" id="btn-zoom-fit">画面にフィット</button>
+          <button type="button" class="btn subtle small" id="btn-zoom-100">100%（1:1等倍）</button>
+          <button type="button" class="btn subtle small" id="btn-zoom-200">200%拡大</button>
+          <span class="hint-text">キャンバス上をクリック：基準色スポイト取得 &amp; 検査スポット更新</span>
+        </div>
+        <div class="status-pill" id="engine-status" aria-live="polite">待機中</div>
+      </div>
+    </section>
+
+    <aside class="control-sidebar" aria-label="検出・除去設定と書き出し">
+      <section class="panel-card">
+        <h2>1. 滲み検出（スポイト基準色）</h2>
+        <p class="panel-desc">空間フィルターを一切使わず、指定した部位の R・G・B 個別レンジを引き伸ばして横縞の色滲みを証明します。</p>
+
+        <div class="swatch-row">
+          <span class="swatch-box" id="ref-swatch" aria-hidden="true"></span>
+          <div class="swatch-meta">
+            <strong id="ref-rgb-text">RGB(239, 189, 166)</strong>
+            <span id="ref-coord-text">画像クリックで基準色を変更</span>
+          </div>
+        </div>
+
+        <div class="preset-chips" role="group" aria-label="代表色クイックプリセット">
+          <button type="button" class="btn chip" data-preset="skin">肌トーン</button>
+          <button type="button" class="btn chip" data-preset="white">白シャツ</button>
+          <button type="button" class="btn chip" data-preset="bg">グレー背景</button>
+          <button type="button" class="btn chip" data-preset="dark">黒髪・濃色</button>
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-levels-gain">階調拡大倍率（感度）</label>
+            <output id="out-levels-gain" for="rng-levels-gain">15x (±8.5階調)</output>
+          </div>
+          <input type="range" id="rng-levels-gain" min="4" max="32" step="1" value="15">
+        </div>
+
+        <div class="spots-header">
+          <h3>比較パネル用の検査スポット（最大4箇所）</h3>
+          <button type="button" class="btn subtle small" id="btn-add-spot">＋ 現在位置を追加</button>
+        </div>
+        <ul class="spot-list" id="spot-list" aria-label="登録済み検査スポット一覧"></ul>
+      </section>
+
+      <section class="panel-card">
+        <h2>2. 横縞・色滲みクレンジング</h2>
+        <p class="panel-desc">主線・文字・顔立ちを100%保護したまま、セル塗り内部の微細な色滲み縞だけをローカル除去します。</p>
+
+        <div class="metrics-grid" aria-label="平坦領域のノイズ計測スコア">
+          <div class="metric-box">
+            <span class="metric-title">横縞色滲み指数</span>
+            <strong class="metric-val" id="metric-stripe">— → —</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-title">平坦部 色差σ</span>
+            <strong class="metric-val" id="metric-chroma">— → —</strong>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-radius">縞の平滑化スケール（半径）</label>
+            <output id="out-radius" for="rng-radius">32 px</output>
+          </div>
+          <input type="range" id="rng-radius" min="12" max="48" step="4" value="32">
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-chroma-sigma">色滲み吸収しきい値（Chroma σ）</label>
+            <output id="out-chroma-sigma" for="rng-chroma-sigma">5.5</output>
+          </div>
+          <input type="range" id="rng-chroma-sigma" min="2.5" max="12.0" step="0.5" value="5.5">
+        </div>
+
+        <details class="advanced-details">
+          <summary>詳細オプション（背景継ぎ目・ディザ・強調倍率）</summary>
+          <div class="details-body">
+            <div class="field-row">
+              <div class="field-label">
+                <label for="rng-luma-sigma">輝度ムラ吸収しきい値（Luma σ）</label>
+                <output id="out-luma-sigma" for="rng-luma-sigma">5.5</output>
+              </div>
+              <input type="range" id="rng-luma-sigma" min="2.0" max="10.0" step="0.5" value="5.5">
+            </div>
+
+            <div class="field-row">
+              <div class="field-label">
+                <label for="rng-chroma-boost">マップ表示の色滲みブースト</label>
+                <output id="out-chroma-boost" for="rng-chroma-boost">24x</output>
+              </div>
+              <input type="range" id="rng-chroma-boost" min="8" max="40" step="2" value="24">
+            </div>
+
+            <label class="check-row" for="chk-dither">
+              <input type="checkbox" id="chk-dither" class="visually-hidden" checked>
+              <span>8bit再バンディング防止の微小ディザ（±0.45 LSB）</span>
+            </label>
+
+            <label class="check-row" for="chk-flatten-bg">
+              <input type="checkbox" id="chk-flatten-bg" class="visually-hidden">
+              <span>外周連結の単色背景パッチ継ぎ目も均一化する</span>
+            </label>
+          </div>
+        </details>
+
+        <button type="button" class="btn secondary full-width" id="btn-rerun-clean">設定を反映して再計算</button>
+      </section>
+
+      <section class="panel-card export-card">
+        <h2>3. 無劣化 PNG 書き出し</h2>
+        <div class="export-buttons">
+          <button type="button" class="btn primary full-width" id="btn-export-cleaned" disabled>
+            クリーンアップ済み画像を保存 (PNG)
+          </button>
+          <button type="button" class="btn outline full-width" id="btn-export-evidence" disabled>
+            第三者共有用・エビデンス比較パネル (PNG)
+          </button>
+          <button type="button" class="btn subtle full-width" id="btn-export-view" disabled>
+            現在表示中の検査ビュー単体を保存 (PNG)
+          </button>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="evidence-dialog" closedby="any" aria-labelledby="dialog-title">
+    <div class="dialog-header">
+      <h2 id="dialog-title">第三者共有用・エビデンス比較パネル プレビュー</h2>
+      <form method="dialog">
+        <button type="submit" class="btn subtle small" value="close">閉じる</button>
+      </form>
+    </div>
+    <p class="dialog-desc">左から［元画像 1:1］・［元画像の無加工レベル拡大（色滲み証拠）］・［除去後 1:1］・［除去後の同レベル拡大］を1枚の無劣化PNGにまとめました。</p>
+    <div class="dialog-preview-wrap">
+      <img id="evidence-preview-img" alt="生成されたエビデンス比較パネルのプレビュー" width="1200" height="800">
+    </div>
+    <div class="dialog-actions">
+      <form method="dialog">
+        <button type="submit" class="btn subtle" value="cancel">キャンセル</button>
+      </form>
+      <button type="button" class="btn primary" id="btn-download-dialog-png">この比較パネルPNGをダウンロード</button>
+    </div>
+  </dialog>
+
+  <footer class="app-footer">
+    <p>すべての画像解析・WebGPU/Worker演算はお使いのブラウザ内メモリのみで実行され、外部サーバーへは一切送信されません。</p>
+  </footer>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
