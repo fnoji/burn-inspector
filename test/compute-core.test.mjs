@@ -425,8 +425,8 @@ test('Mp4VideoMuxer writes nclx colr box when colorSpace metadata is provided', 
   }
 });
 
-test('remuxOriginalAudioBuffers stamps H.264 VUI color metadata onto untagged full-range video', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-vui-stamp-test-'));
+test('remuxOriginalAudioBuffers normalizes full-range video to standard TV-range bt709', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-tv-norm-test-'));
   const untaggedMp4 = path.join(tmpDir, 'untagged.mp4');
   const origMp4 = path.join(tmpDir, 'orig_tv.mp4');
   const fixedMp4 = path.join(tmpDir, 'fixed.mp4');
@@ -443,7 +443,7 @@ test('remuxOriginalAudioBuffers stamps H.264 VUI color metadata onto untagged fu
       untaggedMp4,
     ], { stdio: 'ignore' });
 
-    // 元動画は音声なし・TVレンジ bt709 として用意（元動画タグに引っ張られず実レンジで pc 判定されることを確認）
+    // 元動画は音声なし・TVレンジ bt709 として用意
     execFileSync('ffmpeg', [
       '-y',
       '-f', 'lavfi',
@@ -461,7 +461,7 @@ test('remuxOriginalAudioBuffers stamps H.264 VUI color metadata onto untagged fu
       fs.readFileSync(untaggedMp4),
       fs.readFileSync(origMp4)
     );
-    assert.ok(fixedBuf && fixedBuf.byteLength > 0, 'color-stamped MP4 returned');
+    assert.ok(fixedBuf && fixedBuf.byteLength > 0, 'TV-normalized MP4 returned');
     fs.writeFileSync(fixedMp4, fixedBuf);
 
     execFileSync('ffmpeg', ['-v', 'error', '-i', fixedMp4, '-f', 'null', '-']);
@@ -469,16 +469,62 @@ test('remuxOriginalAudioBuffers stamps H.264 VUI color metadata onto untagged fu
       execFileSync('ffprobe', [
         '-v', 'quiet',
         '-select_streams', 'v:0',
-        '-show_entries', 'stream=color_range,color_space,color_transfer,color_primaries',
+        '-show_entries', 'stream=pix_fmt,color_range,color_space,color_transfer,color_primaries',
         '-print_format', 'json',
         fixedMp4,
       ], { encoding: 'utf8' })
     );
     const s = probe.streams[0];
-    assert.equal(s.color_range, 'pc');
+    assert.equal(s.pix_fmt, 'yuv420p');
+    assert.equal(s.color_range, 'tv');
     assert.equal(s.color_space, 'bt709');
     assert.equal(s.color_transfer, 'bt709');
     assert.equal(s.color_primaries, 'bt709');
+
+    // 実輝度が 0–255 から 16–235（TVレンジ）へ正しく変換されていることを確認
+    const escapedFixed = fixedMp4.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    const stats = JSON.parse(
+      execFileSync('ffprobe', [
+        '-v', 'quiet',
+        '-f', 'lavfi',
+        '-i', `movie='${escapedFixed}',signalstats`,
+        '-show_entries', 'frame_tags=lavfi.signalstats.YMIN,lavfi.signalstats.YMAX',
+        '-read_intervals', '%+#1',
+        '-print_format', 'json',
+      ], { encoding: 'utf8' })
+    );
+    const tags = stats.frames[0].tags;
+    const ymin = Number(tags['lavfi.signalstats.YMIN']);
+    const ymax = Number(tags['lavfi.signalstats.YMAX']);
+    assert.ok(ymin >= 14 && ymin <= 18, `expected TV YMIN ~16, got ${ymin}`);
+    assert.ok(ymax >= 233 && ymax <= 238, `expected TV YMAX ~235, got ${ymax}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('remuxOriginalAudioBuffers leaves already-tagged TV-range audio-less video untouched', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-tv-untouched-test-'));
+  const tvMp4 = path.join(tmpDir, 'tv.mp4');
+
+  try {
+    execFileSync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'color=c=0x808080:s=64x64:r=24:d=0.25',
+      '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p',
+      '-bsf:v', 'h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1',
+      '-color_range', 'tv',
+      '-colorspace', 'bt709',
+      '-color_trc', 'bt709',
+      '-color_primaries', 'bt709',
+      tvMp4,
+    ], { stdio: 'ignore' });
+
+    const buf = fs.readFileSync(tvMp4);
+    const res = await remuxOriginalAudioBuffers(buf, buf);
+    assert.equal(res, null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

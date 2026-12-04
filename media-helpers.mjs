@@ -234,8 +234,8 @@ async function resolveCleanVideoColorParams(cleanPath, origPath, ffprobeBin) {
 }
 
 /**
- * H.264 出力へ SPS VUI および MP4 コンテナのカラー情報を無劣化で付与し、
- * 元動画に音声トラックがある場合は同時にリマックスする。
+ * フルレンジ（pc）出力を配信標準の TV レンジ（yuv420p / bt709）へ高品質正規化し、
+ * タグ欠落動画には SPS VUI / MP4 カラー情報を付与したうえで、元音声を無劣化リマックスする。
  */
 export async function remuxOriginalAudioBuffers(cleanedMp4Bytes, origVideoBytes) {
   const { ffmpegBin, ffprobeBin } = await resolveMediaBins();
@@ -245,6 +245,18 @@ export async function remuxOriginalAudioBuffers(cleanedMp4Bytes, origVideoBytes)
   const cleanPath = path.join(tmpDir, 'clean.mp4');
   const origPath = path.join(tmpDir, 'orig.vid');
   const outPath = path.join(tmpDir, 'out.mp4');
+
+  const runMuxOrTranscode = async (videoArgs, audioCodec, audioArgs) => {
+    const inputs = audioCodec
+      ? ['-i', cleanPath, '-i', origPath, '-map', '0:v:0', '-map', '1:a:0']
+      : ['-i', cleanPath, '-map', '0:v:0'];
+    const tail = audioCodec ? [...audioArgs, '-shortest'] : [];
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', ...inputs, ...videoArgs, ...tail, '-movflags', '+faststart', outPath],
+      { maxBuffer: 32 * 1024 * 1024 }
+    );
+  };
 
   try {
     await Promise.all([
@@ -266,75 +278,74 @@ export async function remuxOriginalAudioBuffers(cleanedMp4Bytes, origVideoBytes)
     const audioInfo = JSON.parse(stdout);
     const audioCodec = audioInfo?.streams?.[0]?.codec_name;
     const isH264 = colorInfo?.codecName === 'h264';
-    // カラー情報欠落（unknown）またはフルレンジ出力のみ SPS VUI 焼き込みを行い、既存の正常な TV レンジ出力には触れない
-    const shouldStampColor = isH264 && Boolean(colorInfo?.needsColorTag || colorInfo?.isFullRange);
+    const isFullRange = Boolean(colorInfo?.isFullRange);
+    const needsTvTagStamp = !isFullRange && isH264 && Boolean(colorInfo?.needsColorTag);
 
-    if (!audioCodec && !shouldStampColor) {
+    // すでに正常な TV レンジで音声もない場合は無変更で返す（Electron / macOS の出力）
+    if (!audioCodec && !isFullRange && !needsTvTagStamp) {
       return null;
-    }
-
-    const videoColorArgs = shouldStampColor
-      ? [
-          '-bsf:v',
-          `h264_metadata=video_full_range_flag=${colorInfo.isFullRange ? 1 : 0}:colour_primaries=${colorInfo.cicp.primaries}:transfer_characteristics=${colorInfo.cicp.transfer}:matrix_coefficients=${colorInfo.cicp.matrix}`,
-          '-color_range',
-          colorInfo.isFullRange ? 'pc' : 'tv',
-          '-colorspace',
-          colorInfo.ffmpegNames.matrix,
-          '-color_trc',
-          colorInfo.ffmpegNames.transfer,
-          '-color_primaries',
-          colorInfo.ffmpegNames.primaries,
-        ]
-      : [];
-
-    if (!audioCodec) {
-      await execFileAsync(ffmpegBin, [
-        '-y',
-        '-i', cleanPath,
-        '-map', '0:v:0',
-        '-c:v', 'copy',
-        ...videoColorArgs,
-        '-movflags', '+faststart',
-        outPath,
-      ]);
-      return await fs.readFile(outPath);
     }
 
     const canCopyAudio = audioCodec === 'aac' || audioCodec === 'mp3';
     const audioArgs = canCopyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'];
 
-    try {
-      await execFileAsync(ffmpegBin, [
-        '-y',
-        '-i', cleanPath,
-        '-i', origPath,
-        '-map', '0:v:0',
-        '-map', '1:a:0',
-        '-c:v', 'copy',
-        ...videoColorArgs,
-        ...audioArgs,
-        '-shortest',
-        '-movflags', '+faststart',
-        outPath,
-      ]);
-    } catch {
-      if (videoColorArgs.length === 0) throw new Error('Audio remux failed');
-      // h264_metadata が一部ストリームで失敗した場合は従来の音声リマックスへフォールバック
-      await execFileAsync(ffmpegBin, [
-        '-y',
-        '-i', cleanPath,
-        '-i', origPath,
-        '-map', '0:v:0',
-        '-map', '1:a:0',
-        '-c:v', 'copy',
-        ...audioArgs,
-        '-shortest',
-        '-movflags', '+faststart',
-        outPath,
-      ]);
+    const buildVuiCopyArgs = () =>
+      isH264
+        ? [
+            '-c:v',
+            'copy',
+            '-bsf:v',
+            `h264_metadata=video_full_range_flag=${isFullRange ? 1 : 0}:colour_primaries=${colorInfo.cicp.primaries}:transfer_characteristics=${colorInfo.cicp.transfer}:matrix_coefficients=${colorInfo.cicp.matrix}`,
+            '-color_range',
+            isFullRange ? 'pc' : 'tv',
+            '-colorspace',
+            colorInfo.ffmpegNames.matrix,
+            '-color_trc',
+            colorInfo.ffmpegNames.transfer,
+            '-color_primaries',
+            colorInfo.ffmpegNames.primaries,
+          ]
+        : ['-c:v', 'copy'];
+
+    if (isFullRange) {
+      // ブラウザ側の WebCodecs がフルレンジ（pc）で出力した場合、VLC や SNS での白飛びを防ぐため
+      // Electron / macOS と同一の標準 TV レンジ（yuv420p / bt709）へ高品質変換する
+      const inMat = colorInfo.ffmpegNames.matrix;
+      const inPrim = colorInfo.ffmpegNames.primaries;
+      const inTrc = colorInfo.ffmpegNames.transfer;
+      const vf = `setparams=range=full:color_primaries=${inPrim}:color_trc=${inTrc}:colorspace=${inMat},scale=in_range=full:out_range=tv:in_color_matrix=${inMat}:out_color_matrix=bt709,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p`;
+      const tvEncodeArgs = [
+        '-vf', vf,
+        '-c:v', 'libx264',
+        '-crf', '12',
+        '-preset', 'veryfast',
+        '-pix_fmt', 'yuv420p',
+        '-color_range', 'tv',
+        '-colorspace', 'bt709',
+        '-color_trc', 'bt709',
+        '-color_primaries', 'bt709',
+      ];
+      try {
+        await runMuxOrTranscode(tvEncodeArgs, audioCodec, audioArgs);
+      } catch {
+        // libx264 非搭載環境等では従来の無劣化 pc タグ付与へフォールバック
+        await runMuxOrTranscode(buildVuiCopyArgs(), audioCodec, audioArgs);
+      }
+      return await fs.readFile(outPath);
     }
 
+    if (needsTvTagStamp) {
+      try {
+        await runMuxOrTranscode(buildVuiCopyArgs(), audioCodec, audioArgs);
+      } catch {
+        if (!audioCodec) throw new Error('Color tag stamp failed');
+        await runMuxOrTranscode(['-c:v', 'copy'], audioCodec, audioArgs);
+      }
+      return await fs.readFile(outPath);
+    }
+
+    // 正常な TV レンジ動画への音声リマックスのみ（映像ストリーム無変更）
+    await runMuxOrTranscode(['-c:v', 'copy'], audioCodec, audioArgs);
     return await fs.readFile(outPath);
   } catch {
     return null;
