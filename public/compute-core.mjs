@@ -235,178 +235,198 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
     dither = true,
     flattenBg = false,
     bgTolerance = 16,
+    passes = 1,
+    cleanOnly = false,
   } = options;
 
-  const pixelCount = width * height;
-  const Y = new Float32Array(pixelCount);
-  const Cb = new Float32Array(pixelCount);
-  const Cr = new Float32Array(pixelCount);
+  const totalPasses = Math.max(1, Math.min(3, Math.round(passes)));
+  const runSinglePass = (inRgba, applyDither, buildMaps) => {
+    const pixelCount = width * height;
+    const Y = new Float32Array(pixelCount);
+    const Cb = new Float32Array(pixelCount);
+    const Cr = new Float32Array(pixelCount);
 
-  for (let i = 0; i < pixelCount; i++) {
-    const o = i * 4;
-    const r = srcRgba[o];
-    const g = srcRgba[o + 1];
-    const b = srcRgba[o + 2];
-    Y[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    Cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
-    Cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
-  }
-
-  // Light 3x3 isotropic pre-smooth ONLY for clean visual boost/map residuals (prevents 1px grain from dominating boost views)
-  const sY = new Float32Array(pixelCount);
-  const sCb = new Float32Array(pixelCount);
-  const sCr = new Float32Array(pixelCount);
-  for (let y = 0; y < height; y++) {
-    const ym = Math.max(0, y - 1);
-    const yp = Math.min(height - 1, y + 1);
-    for (let x = 0; x < width; x++) {
-      const xm = Math.max(0, x - 1);
-      const xp = Math.min(width - 1, x + 1);
-      const i00 = ym * width + xm, i01 = ym * width + x, i02 = ym * width + xp;
-      const i10 = y * width + xm,  i11 = y * width + x,  i12 = y * width + xp;
-      const i20 = yp * width + xm, i21 = yp * width + x, i22 = yp * width + xp;
-      sY[i11] = (Y[i00] + 2*Y[i01] + Y[i02] + 2*Y[i10] + 4*Y[i11] + 2*Y[i12] + Y[i20] + 2*Y[i21] + Y[i22]) * 0.0625;
-      sCb[i11] = (Cb[i00] + 2*Cb[i01] + Cb[i02] + 2*Cb[i10] + 4*Cb[i11] + 2*Cb[i12] + Cb[i20] + 2*Cb[i21] + Cb[i22]) * 0.0625;
-      sCr[i11] = (Cr[i00] + 2*Cr[i01] + Cr[i02] + 2*Cr[i10] + 4*Cr[i11] + 2*Cr[i12] + Cr[i20] + 2*Cr[i21] + Cr[i22]) * 0.0625;
+    for (let i = 0; i < pixelCount; i++) {
+      const o = i * 4;
+      const r = inRgba[o];
+      const g = inRgba[o + 1];
+      const b = inRgba[o + 2];
+      Y[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+      Cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
+      Cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
     }
-  }
 
-  const inv2L2 = 1.0 / (2.0 * lumaSigma * lumaSigma);
-  const inv2C2 = 1.0 / (2.0 * chromaSigma * chromaSigma);
-  const spatialSigma = radius * 0.7;
-  const inv2S2 = 1.0 / (2.0 * spatialSigma * spatialSigma);
-
-  const offsets = [];
-  for (let d = -radius; d <= radius; d += stride) offsets.push(d);
-  const nOff = offsets.length;
-  const spatialWeights = new Float32Array(nOff * nOff);
-  for (let iy = 0; iy < nOff; iy++) {
-    for (let ix = 0; ix < nOff; ix++) {
-      const dy = offsets[iy];
-      const dx = offsets[ix];
-      spatialWeights[iy * nOff + ix] = Math.exp(-(dx * dx + dy * dy) * inv2S2);
-    }
-  }
-
-  let cleanedRgba = new Uint8ClampedArray(pixelCount * 4);
-  const naturalBoostRgba = new Uint8ClampedArray(pixelCount * 4);
-  const isolatedMapRgba = new Uint8ClampedArray(pixelCount * 4);
-
-  for (let y = 0; y < height; y++) {
-    const ym1 = Math.max(0, y - 1);
-    const yp1 = Math.min(height - 1, y + 1);
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const cY = Y[idx];
-      const cCb = Cb[idx];
-      const cCr = Cr[idx];
-
-      // 3x3 local luminance range for razor-sharp line-art & typography protection
-      let yMin = 255.0;
-      let yMax = 0.0;
-      const xm1 = Math.max(0, x - 1);
-      const xp1 = Math.min(width - 1, x + 1);
-      for (let yy = ym1; yy <= yp1; yy++) {
-        const rowOff = yy * width;
-        for (let xx = xm1; xx <= xp1; xx++) {
-          const v = Y[rowOff + xx];
-          if (v < yMin) yMin = v;
-          if (v > yMax) yMax = v;
+    let sY = null;
+    let sCb = null;
+    let sCr = null;
+    if (buildMaps) {
+      sY = new Float32Array(pixelCount);
+      sCb = new Float32Array(pixelCount);
+      sCr = new Float32Array(pixelCount);
+      for (let y = 0; y < height; y++) {
+        const ym = Math.max(0, y - 1);
+        const yp = Math.min(height - 1, y + 1);
+        for (let x = 0; x < width; x++) {
+          const xm = Math.max(0, x - 1);
+          const xp = Math.min(width - 1, x + 1);
+          const i00 = ym * width + xm, i01 = ym * width + x, i02 = ym * width + xp;
+          const i10 = y * width + xm,  i11 = y * width + x,  i12 = y * width + xp;
+          const i20 = yp * width + xm, i21 = yp * width + x, i22 = yp * width + xp;
+          sY[i11] = (Y[i00] + 2*Y[i01] + Y[i02] + 2*Y[i10] + 4*Y[i11] + 2*Y[i12] + Y[i20] + 2*Y[i21] + Y[i22]) * 0.0625;
+          sCb[i11] = (Cb[i00] + 2*Cb[i01] + Cb[i02] + 2*Cb[i10] + 4*Cb[i11] + 2*Cb[i12] + Cb[i20] + 2*Cb[i21] + Cb[i22]) * 0.0625;
+          sCr[i11] = (Cr[i00] + 2*Cr[i01] + Cr[i02] + 2*Cr[i10] + 4*Cr[i11] + 2*Cr[i12] + Cr[i20] + 2*Cr[i21] + Cr[i22]) * 0.0625;
         }
       }
-      const edgeProtect = Math.min(1.0, Math.max(0.0, (yMax - yMin - 8.0) / 10.0));
+    }
 
-      let accY = 0.0;
-      let accCb = 0.0;
-      let accCr = 0.0;
-      let wSum = 0.0;
+    const inv2L2 = 1.0 / (2.0 * lumaSigma * lumaSigma);
+    const inv2C2 = 1.0 / (2.0 * chromaSigma * chromaSigma);
+    const spatialSigma = radius * 0.7;
+    const inv2S2 = 1.0 / (2.0 * spatialSigma * spatialSigma);
 
-      for (let iy = 0; iy < nOff; iy++) {
-        let ny = y + offsets[iy];
-        if (ny < 0) ny = -ny;
-        else if (ny >= height) ny = 2 * height - 2 - ny;
-        ny = Math.max(0, Math.min(height - 1, ny));
-        const rowBase = ny * width;
+    const offsets = [];
+    for (let d = -radius; d <= radius; d += stride) offsets.push(d);
+    const nOff = offsets.length;
+    const spatialWeights = new Float32Array(nOff * nOff);
+    for (let iy = 0; iy < nOff; iy++) {
+      for (let ix = 0; ix < nOff; ix++) {
+        const dy = offsets[iy];
+        const dx = offsets[ix];
+        spatialWeights[iy * nOff + ix] = Math.exp(-(dx * dx + dy * dy) * inv2S2);
+      }
+    }
 
-        for (let ix = 0; ix < nOff; ix++) {
-          let nx = x + offsets[ix];
-          if (nx < 0) nx = -nx;
-          else if (nx >= width) nx = 2 * width - 2 - nx;
-          nx = Math.max(0, Math.min(width - 1, nx));
+    const cleaned = new Uint8ClampedArray(pixelCount * 4);
+    const naturalBoost = buildMaps ? new Uint8ClampedArray(pixelCount * 4) : null;
+    const isolatedMap = buildMaps ? new Uint8ClampedArray(pixelCount * 4) : null;
 
-          const nIdx = rowBase + nx;
-          const dY = Y[nIdx] - cY;
-          const dCb = Cb[nIdx] - cCb;
-          const dCr = Cr[nIdx] - cCr;
-          const exponent = -(dY * dY) * inv2L2 - (dCb * dCb + dCr * dCr) * inv2C2;
-          if (exponent > -14.0) {
-            const w = spatialWeights[iy * nOff + ix] * Math.exp(exponent);
-            accY += Y[nIdx] * w;
-            accCb += Cb[nIdx] * w;
-            accCr += Cr[nIdx] * w;
-            wSum += w;
+    for (let y = 0; y < height; y++) {
+      const ym1 = Math.max(0, y - 1);
+      const yp1 = Math.min(height - 1, y + 1);
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        const cY = Y[idx];
+        const cCb = Cb[idx];
+        const cCr = Cr[idx];
+
+        let yMin = 255.0;
+        let yMax = 0.0;
+        const xm1 = Math.max(0, x - 1);
+        const xp1 = Math.min(width - 1, x + 1);
+        for (let yy = ym1; yy <= yp1; yy++) {
+          const rowOff = yy * width;
+          for (let xx = xm1; xx <= xp1; xx++) {
+            const v = Y[rowOff + xx];
+            if (v < yMin) yMin = v;
+            if (v > yMax) yMax = v;
           }
         }
+        const edgeProtect = Math.min(1.0, Math.max(0.0, (yMax - yMin - 8.0) / 10.0));
+
+        let accY = 0.0;
+        let accCb = 0.0;
+        let accCr = 0.0;
+        let wSum = 0.0;
+
+        for (let iy = 0; iy < nOff; iy++) {
+          let ny = y + offsets[iy];
+          if (ny < 0) ny = -ny;
+          else if (ny >= height) ny = 2 * height - 2 - ny;
+          ny = Math.max(0, Math.min(height - 1, ny));
+          const rowBase = ny * width;
+
+          for (let ix = 0; ix < nOff; ix++) {
+            let nx = x + offsets[ix];
+            if (nx < 0) nx = -nx;
+            else if (nx >= width) nx = 2 * width - 2 - nx;
+            nx = Math.max(0, Math.min(width - 1, nx));
+
+            const nIdx = rowBase + nx;
+            const dY = Y[nIdx] - cY;
+            const dCb = Cb[nIdx] - cCb;
+            const dCr = Cr[nIdx] - cCr;
+            const exponent = -(dY * dY) * inv2L2 - (dCb * dCb + dCr * dCr) * inv2C2;
+            if (exponent > -14.0) {
+              const w = spatialWeights[iy * nOff + ix] * Math.exp(exponent);
+              accY += Y[nIdx] * w;
+              accCb += Cb[nIdx] * w;
+              accCr += Cr[nIdx] * w;
+              wSum += w;
+            }
+          }
+        }
+
+        const invW = wSum > 1e-8 ? 1.0 / wSum : 1.0;
+        const baseY = wSum > 1e-8 ? accY * invW : cY;
+        const baseCb = wSum > 1e-8 ? accCb * invW : cCb;
+        const baseCr = wSum > 1e-8 ? accCr * invW : cCr;
+
+        const finY = baseY * (1.0 - edgeProtect) + cY * edgeProtect;
+        const finCb = baseCb * (1.0 - edgeProtect) + cCb * edgeProtect;
+        const finCr = baseCr * (1.0 - edgeProtect) + cCr * edgeProtect;
+
+        let cleanR = finY + 1.402 * (finCr - 128.0);
+        let cleanG = finY - 0.344136 * (finCb - 128.0) - 0.714136 * (finCr - 128.0);
+        let cleanB = finY + 1.772 * (finCb - 128.0);
+
+        if (applyDither && edgeProtect < 0.5) {
+          cleanR += (hash01(x, y, 0) - hash01(x, y, 3)) * 0.45;
+          cleanG += (hash01(x, y, 1) - hash01(x, y, 4)) * 0.45;
+          cleanB += (hash01(x, y, 2) - hash01(x, y, 5)) * 0.45;
+        }
+
+        const o = idx * 4;
+        const alpha = inRgba[o + 3];
+        cleaned[o] = Math.round(cleanR);
+        cleaned[o + 1] = Math.round(cleanG);
+        cleaned[o + 2] = Math.round(cleanB);
+        cleaned[o + 3] = alpha;
+
+        if (buildMaps) {
+          const resY = sY[idx] - baseY;
+          const resCb = sCb[idx] - baseCb;
+          const resCr = sCr[idx] - baseCr;
+
+          const bstY = baseY + resY * lumaBoost;
+          const bstCb = baseCb + resCb * chromaBoost;
+          const bstCr = baseCr + resCr * chromaBoost;
+          naturalBoost[o] = bstY + 1.402 * (bstCr - 128.0);
+          naturalBoost[o + 1] = bstY - 0.344136 * (bstCb - 128.0) - 0.714136 * (bstCr - 128.0);
+          naturalBoost[o + 2] = bstY + 1.772 * (bstCb - 128.0);
+          naturalBoost[o + 3] = alpha;
+
+          const ctxY = 128.0 + (cY - 128.0) * 0.18 + resY * (lumaBoost * 1.15);
+          const mapCb = 128.0 + resCb * (chromaBoost * 1.15);
+          const mapCr = 128.0 + resCr * (chromaBoost * 1.15);
+          isolatedMap[o] = ctxY + 1.402 * (mapCr - 128.0);
+          isolatedMap[o + 1] = ctxY - 0.344136 * (mapCb - 128.0) - 0.714136 * (mapCr - 128.0);
+          isolatedMap[o + 2] = ctxY + 1.772 * (mapCb - 128.0);
+          isolatedMap[o + 3] = alpha;
+        }
       }
-
-      const invW = wSum > 1e-8 ? 1.0 / wSum : 1.0;
-      const baseY = wSum > 1e-8 ? accY * invW : cY;
-      const baseCb = wSum > 1e-8 ? accCb * invW : cCb;
-      const baseCr = wSum > 1e-8 ? accCr * invW : cCr;
-
-      // 1) Cleaned output (protected edges + optional sub-LSB triangular dither)
-      const finY = baseY * (1.0 - edgeProtect) + cY * edgeProtect;
-      const finCb = baseCb * (1.0 - edgeProtect) + cCb * edgeProtect;
-      const finCr = baseCr * (1.0 - edgeProtect) + cCr * edgeProtect;
-
-      let cleanR = finY + 1.402 * (finCr - 128.0);
-      let cleanG = finY - 0.344136 * (finCb - 128.0) - 0.714136 * (finCr - 128.0);
-      let cleanB = finY + 1.772 * (finCb - 128.0);
-
-      if (dither && edgeProtect < 0.5) {
-        cleanR += (hash01(x, y, 0) - hash01(x, y, 3)) * 0.45;
-        cleanG += (hash01(x, y, 1) - hash01(x, y, 4)) * 0.45;
-        cleanB += (hash01(x, y, 2) - hash01(x, y, 5)) * 0.45;
-      }
-
-      const o = idx * 4;
-      const alpha = srcRgba[o + 3];
-      cleanedRgba[o] = Math.round(cleanR);
-      cleanedRgba[o + 1] = Math.round(cleanG);
-      cleanedRgba[o + 2] = Math.round(cleanB);
-      cleanedRgba[o + 3] = alpha;
-
-      // 2) Natural Boost & 3) Isolated Neutral-Gray Map
-      const resY = sY[idx] - baseY;
-      const resCb = sCb[idx] - baseCb;
-      const resCr = sCr[idx] - baseCr;
-
-      const bstY = baseY + resY * lumaBoost;
-      const bstCb = baseCb + resCb * chromaBoost;
-      const bstCr = baseCr + resCr * chromaBoost;
-      naturalBoostRgba[o] = bstY + 1.402 * (bstCr - 128.0);
-      naturalBoostRgba[o + 1] = bstY - 0.344136 * (bstCb - 128.0) - 0.714136 * (bstCr - 128.0);
-      naturalBoostRgba[o + 2] = bstY + 1.772 * (bstCb - 128.0);
-      naturalBoostRgba[o + 3] = alpha;
-
-      const ctxY = 128.0 + (cY - 128.0) * 0.18 + resY * (lumaBoost * 1.15);
-      const mapCb = 128.0 + resCb * (chromaBoost * 1.15);
-      const mapCr = 128.0 + resCr * (chromaBoost * 1.15);
-      isolatedMapRgba[o] = ctxY + 1.402 * (mapCr - 128.0);
-      isolatedMapRgba[o + 1] = ctxY - 0.344136 * (mapCb - 128.0) - 0.714136 * (mapCr - 128.0);
-      isolatedMapRgba[o + 2] = ctxY + 1.772 * (mapCb - 128.0);
-      isolatedMapRgba[o + 3] = alpha;
     }
+
+    return { cleaned, naturalBoost, isolatedMap };
+  };
+
+  const first = runSinglePass(srcRgba, dither && totalPasses === 1, !cleanOnly);
+  let cleanedRgba = first.cleaned;
+  for (let p = 2; p <= totalPasses; p++) {
+    cleanedRgba = runSinglePass(cleanedRgba, dither && p === totalPasses, false).cleaned;
   }
 
   if (flattenBg) {
     cleanedRgba = flattenConnectedBackground(cleanedRgba, width, height, bgTolerance);
   }
 
+  if (cleanOnly) {
+    return { cleanedRgba };
+  }
+
   return {
     cleanedRgba,
-    naturalBoostRgba,
-    isolatedMapRgba,
+    naturalBoostRgba: first.naturalBoost,
+    isolatedMapRgba: first.isolatedMap,
     beforeMetrics: computeBurnMetrics(srcRgba, width, height),
     afterMetrics: computeBurnMetrics(cleanedRgba, width, height),
   };

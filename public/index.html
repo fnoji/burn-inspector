@@ -17,24 +17,24 @@
       </svg>
       <div>
         <h1>AI 生成焼け・色滲みインスペクター</h1>
-        <p class="subtitle">完全ローカル完結（外部送信ゼロ）・無劣化PNGの色滲み可視化＆デバンディング除去</p>
+        <p class="subtitle">完全ローカル完結（外部送信ゼロ）・画像（PNG）＆動画（MP4/WebM/MOV）のフレーム単位色滲み可視化・除去</p>
       </div>
     </div>
 
     <div class="header-actions">
       <label class="file-input-wrap" for="file-upload">
-        <input type="file" id="file-upload" accept="image/png,image/jpeg,image/webp">
+        <input type="file" id="file-upload" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v,.mkv,.avi">
       </label>
     </div>
   </header>
 
   <div class="jpeg-warning" id="jpeg-warning" hidden role="status">
     <strong>JPEG/非可逆圧縮画像を検出:</strong>
-    JPEGの4:2:0色差圧縮がかかっている場合、微細な横縞の色滲みが8×8ブロックノイズに潰れていることがあります。可能な限り生成直後の元PNGをご使用ください。
+    JPEGの4:2:0色差圧縮がかかっている場合、微細な横縞の色滲みが8×8ブロックノイズに潰れていることがあります。可能な限り生成直後の元PNGまたは高ビットレート動画をご使用ください。
   </div>
 
   <main class="workspace-grid">
-    <section class="stage-column" aria-label="画像検査ビューア">
+    <section class="stage-column" aria-label="画像・動画フレーム検査ビューア">
       <div class="stage-toolbar">
         <div class="mode-tabs" role="radiogroup" aria-label="表示モード切替">
           <label class="mode-pill">
@@ -62,19 +62,22 @@
         <div class="source-switch">
           <label class="toggle-chip" for="chk-inspect-cleaned">
             <input type="checkbox" id="chk-inspect-cleaned" class="visually-hidden">
-            <span>除去後の画像を検出器にかける（消去確認）</span>
+            <span>除去後のフレーム/画像を検出器にかける（消去確認）</span>
           </label>
           <label class="toggle-chip" for="chk-split-compare">
             <input type="checkbox" id="chk-split-compare" class="visually-hidden" checked>
-            <span>左：元画像 ／ 右：現在のモード で分割比較</span>
+            <span>左：元フレーム ／ 右：現在のモード で分割比較</span>
           </label>
+          <button type="button" class="btn subtle small" id="btn-hold-orig" title="ショートカット: Bキー長押し">
+            押している間だけ元フレーム表示 (B)
+          </button>
         </div>
       </div>
 
       <div class="canvas-dropzone" id="dropzone">
         <div class="empty-prompt" id="empty-prompt">
-          <p class="empty-title">ここに PNG 画像をドラッグ＆ドロップ、または <code>⌘V / Ctrl+V</code> で貼り付け</p>
-          <p class="empty-hint">画像上の気になる部位（肌・白いシャツ・髪・背景）をクリックすると、その色を基準に微細な横縞や色滲みを即座に炙り出します。</p>
+          <p class="empty-title" id="empty-title">ここに 画像（PNG）または 動画（MP4 / WebM / MOV）をドロップ、または <code>⌘V / Ctrl+V</code> で貼り付け</p>
+          <p class="empty-hint" id="empty-hint">動画の場合は下のシークバーで任意のフレームに移動しながら、色滲みの可視化や除去前後の変化をリアルタイムで見比べられます。</p>
         </div>
 
         <div class="viewport-frame" id="viewport-frame" hidden style="--split-pct: 50%;">
@@ -86,9 +89,40 @@
               <span class="split-handle" aria-hidden="true">⇔</span>
             </div>
             <div class="probe-marker" id="probe-marker" hidden aria-hidden="true"></div>
+            <div class="split-badges" id="split-badges" aria-hidden="true">
+              <span class="split-badge orig">元フレーム (Before)</span>
+              <span class="split-badge after" id="after-mode-badge">除去後 (After)</span>
+            </div>
           </div>
         </div>
       </div>
+
+      <div class="video-bar" id="video-bar" hidden aria-label="動画シークバー・フレーム操作">
+        <div class="video-seek-row">
+          <label class="video-seek-label" for="rng-video-frame">シーク</label>
+          <input type="range" id="rng-video-frame" min="0" max="100" step="1" value="0">
+          <output class="video-frame-readout" id="video-frame-readout" for="rng-video-frame">Frame 0 / 0 (0.00s / 0.00s)</output>
+        </div>
+
+        <div class="video-controls-row">
+          <div class="video-transport" role="group" aria-label="フレーム送り操作">
+            <button type="button" class="btn subtle small" id="btn-prev-10f" title="Shift + ←">-10f</button>
+            <button type="button" class="btn secondary small" id="btn-prev-1f" title="← キー">◀ -1フレーム</button>
+            <button type="button" class="btn primary small" id="btn-play-pause" title="Space キー">▶ 再生</button>
+            <button type="button" class="btn secondary small" id="btn-next-1f" title="→ キー">+1フレーム ▶</button>
+            <button type="button" class="btn subtle small" id="btn-next-10f" title="Shift + →">+10f</button>
+          </div>
+
+          <span class="video-shortcut-hint">シークバーをドラッグして各フレームの除去前後を即座に比較（<code>←</code> / <code>→</code> で1コマ送り）</span>
+
+          <div class="video-fps-box">
+            <label for="inp-video-fps">FPS:</label>
+            <input type="number" id="inp-video-fps" min="1" max="120" step="0.01" value="24">
+          </div>
+        </div>
+      </div>
+
+      <video id="hidden-video-decoder" muted playsinline preload="auto" hidden></video>
 
       <div class="stage-footer">
         <div class="zoom-bar" role="group" aria-label="表示倍率と操作ヒント">
@@ -110,7 +144,7 @@
           <span class="swatch-box" id="ref-swatch" aria-hidden="true"></span>
           <div class="swatch-meta">
             <strong id="ref-rgb-text">RGB(239, 189, 166)</strong>
-            <span id="ref-coord-text">画像クリックで基準色を変更</span>
+            <span id="ref-coord-text">画像/フレームクリックで基準色を変更</span>
           </div>
         </div>
 
@@ -138,7 +172,7 @@
 
       <section class="panel-card">
         <h2>2. 横縞・色滲みクレンジング</h2>
-        <p class="panel-desc">主線・文字・顔立ちを100%保護したまま、セル塗り内部の微細な色滲み縞だけをローカル除去します。</p>
+        <p class="panel-desc">主線・文字・輪郭を保護したまま、塗り内部の微細な色滲み縞だけをローカル除去します。</p>
 
         <div class="metrics-grid" aria-label="平坦領域のノイズ計測スコア">
           <div class="metric-box">
@@ -165,6 +199,14 @@
             <output id="out-chroma-sigma" for="rng-chroma-sigma">5.5</output>
           </div>
           <input type="range" id="rng-chroma-sigma" min="2.5" max="12.0" step="0.5" value="5.5">
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-passes">反復パス回数（頑固な縞の重ねがけ）</label>
+            <output id="out-passes" for="rng-passes">1回</output>
+          </div>
+          <input type="range" id="rng-passes" min="1" max="3" step="1" value="1">
         </div>
 
         <details class="advanced-details">
@@ -198,11 +240,45 @@
           </div>
         </details>
 
-        <button type="button" class="btn secondary full-width" id="btn-rerun-clean">設定を反映して再計算</button>
+        <button type="button" class="btn secondary full-width" id="btn-rerun-clean">現在フレーム/画像に設定を反映</button>
       </section>
 
       <section class="panel-card export-card">
-        <h2>3. 無劣化 PNG 書き出し</h2>
+        <h2>3. 書き出し（動画 MP4 / 静止画 PNG）</h2>
+
+        <div class="video-export-block" id="video-export-block" hidden>
+          <div class="field-row">
+            <div class="field-label">
+              <label for="sel-video-bitrate">MP4 映像ビットレート</label>
+            </div>
+            <select id="sel-video-bitrate" class="native-select">
+              <option value="20000000">高画質 (20 Mbps)</option>
+              <option value="35000000" selected>スタジオ高品質・再バンディング防止 (35 Mbps)</option>
+              <option value="50000000">マスター品質 (50 Mbps)</option>
+            </select>
+          </div>
+
+          <div class="video-batch-actions">
+            <button type="button" class="btn primary full-width" id="btn-export-video">
+              全フレームを一括除去して動画を保存 (MP4)
+            </button>
+            <button type="button" class="btn outline full-width" id="btn-cancel-video" hidden>
+              動画処理を中断する
+            </button>
+          </div>
+
+          <div class="video-progress-box" id="video-progress-box" hidden>
+            <div class="field-label">
+              <label for="video-progress" id="video-progress-label">フレーム処理中…</label>
+              <span class="progress-pct" id="video-progress-pct">0%</span>
+            </div>
+            <progress id="video-progress" max="100" value="0"></progress>
+            <p class="progress-status" id="video-progress-status" role="status" aria-live="polite"></p>
+          </div>
+
+          <hr class="section-divider">
+        </div>
+
         <div class="export-buttons">
           <button type="button" class="btn primary full-width" id="btn-export-cleaned" disabled>
             クリーンアップ済み画像を保存 (PNG)
@@ -238,7 +314,7 @@
   </dialog>
 
   <footer class="app-footer">
-    <p>すべての画像解析・WebGPU/Worker演算はお使いのブラウザ内メモリのみで実行され、外部サーバーへは一切送信されません。</p>
+    <p>すべての画像・動画フレーム解析およびWebGPU/WebCodecs演算はお使いの端末内メモリのみで実行され、外部サーバーへは一切送信されません。</p>
   </footer>
 
   <script type="module" src="./app.mjs"></script>

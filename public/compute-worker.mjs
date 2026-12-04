@@ -349,8 +349,11 @@ async function setUpGpu(pixelCount) {
         lumaBoost = 14.0,
         chromaBoost = 24.0,
         dither = true,
+        passes = 1,
+        cleanOnly = false,
       } = options;
 
+      const totalPasses = Math.max(1, Math.min(3, Math.round(passes)));
       const count = width * height;
       const bSize = count * 4;
       const spatialSigma = radius * 0.7;
@@ -382,21 +385,46 @@ async function setUpGpu(pixelCount) {
         new Uint32Array(srcRgba.buffer, srcRgba.byteOffset, count)
       );
 
+      const wgCounts = state.workgroupCounts(count);
       device.pushErrorScope('validation');
       const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, state.bindGroup);
-      pass.dispatchWorkgroups(...state.workgroupCounts(count));
-      pass.end();
+
+      // Pass 1 (also captures original-source boost & map views)
+      {
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, state.bindGroup);
+        pass.dispatchWorkgroups(...wgCounts);
+        pass.end();
+      }
+
+      if (!cleanOnly) {
+        encoder.copyBufferToBuffer(boostBuf, 0, stageBoost, 0, bSize);
+        encoder.copyBufferToBuffer(mapBuf, 0, stageMap, 0, bSize);
+      }
+
+      // Optional iterative passes directly in GPU VRAM (zero CPU round-trip)
+      for (let p = 2; p <= totalPasses; p++) {
+        encoder.copyBufferToBuffer(cleanBuf, 0, srcBuf, 0, bSize);
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, state.bindGroup);
+        pass.dispatchWorkgroups(...wgCounts);
+        pass.end();
+      }
 
       encoder.copyBufferToBuffer(cleanBuf, 0, stageClean, 0, bSize);
-      encoder.copyBufferToBuffer(boostBuf, 0, stageBoost, 0, bSize);
-      encoder.copyBufferToBuffer(mapBuf, 0, stageMap, 0, bSize);
       device.queue.submit([encoder.finish()]);
 
       const submitErr = await device.popErrorScope();
       if (submitErr) throw new Error('WebGPU validation failed');
+
+      if (cleanOnly) {
+        await stageClean.mapAsync(GPUMapMode.READ);
+        const cleanedRgba = new Uint8ClampedArray(stageClean.getMappedRange().slice(0));
+        stageClean.unmap();
+        return { cleanedRgba };
+      }
 
       await Promise.all([
         stageClean.mapAsync(GPUMapMode.READ),
@@ -424,6 +452,7 @@ async function setUpGpu(pixelCount) {
 async function processJob(jobId, srcRgba, width, height, options = {}) {
   const t0 = performance.now();
   const pixelCount = width * height;
+  const cleanOnly = Boolean(options.cleanOnly);
 
   if (gpu === undefined) {
     gpu = await setUpGpu(pixelCount);
@@ -450,13 +479,17 @@ async function processJob(jobId, srcRgba, width, height, options = {}) {
           options.bgTolerance ?? 16
         );
       }
-      out = {
-        cleanedRgba,
-        naturalBoostRgba: gpuRes.naturalBoostRgba,
-        isolatedMapRgba: gpuRes.isolatedMapRgba,
-        beforeMetrics: computeBurnMetrics(srcRgba, width, height),
-        afterMetrics: computeBurnMetrics(cleanedRgba, width, height),
-      };
+      if (cleanOnly) {
+        out = { cleanedRgba };
+      } else {
+        out = {
+          cleanedRgba,
+          naturalBoostRgba: gpuRes.naturalBoostRgba,
+          isolatedMapRgba: gpuRes.isolatedMapRgba,
+          beforeMetrics: computeBurnMetrics(srcRgba, width, height),
+          afterMetrics: computeBurnMetrics(cleanedRgba, width, height),
+        };
+      }
       backend = 'WebGPU Compute';
     } catch {
       gpu?.useFallback();
@@ -470,6 +503,19 @@ async function processJob(jobId, srcRgba, width, height, options = {}) {
   }
 
   const elapsedMs = Math.round(performance.now() - t0);
+  if (cleanOnly) {
+    self.postMessage(
+      {
+        jobId,
+        backend,
+        elapsedMs,
+        cleanedBuffer: out.cleanedRgba.buffer,
+      },
+      [out.cleanedRgba.buffer]
+    );
+    return;
+  }
+
   self.postMessage(
     {
       jobId,

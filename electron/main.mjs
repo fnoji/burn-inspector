@@ -2,6 +2,11 @@ import { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, protocol } from
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  normalizeVideoBufferForBrowser,
+  probeVideoFpsBuffer,
+  remuxOriginalAudioBuffers,
+} from '../media-helpers.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -16,11 +21,15 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
   '.svg': 'image/svg+xml',
 };
 
-// Register custom privileged scheme `app://` BEFORE app is ready so WebGPU (`navigator.gpu`)
-// and Module Workers (`new Worker(..., { type: 'module' })`) run in a true Secure Context without needing any TCP port!
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'app',
@@ -42,7 +51,7 @@ async function sendLocalFileToRenderer(win, filePath) {
   try {
     const buf = await fs.readFile(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    const mime = MIME_TYPES[ext] || 'image/png';
+    const mime = MIME_TYPES[ext] || 'application/octet-stream';
     const name = path.basename(filePath);
     win.webContents.send('app:open-image', {
       name,
@@ -79,13 +88,18 @@ function buildAppMenu() {
       label: 'ファイル',
       submenu: [
         {
-          label: '画像を開く…',
+          label: '画像 / 動画を開く…',
           accelerator: 'CmdOrCtrl+O',
           click: async () => {
             if (!mainWindow) return;
             const res = await dialog.showOpenDialog(mainWindow, {
               properties: ['openFile'],
-              filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+              filters: [
+                {
+                  name: 'Images & Videos',
+                  extensions: ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi'],
+                },
+              ],
             });
             if (!res.canceled && res.filePaths[0]) {
               await sendLocalFileToRenderer(mainWindow, res.filePaths[0]);
@@ -151,6 +165,13 @@ function createWindow() {
 
   mainWindow.loadURL('app://bundle/index.html');
 
+  // Prevent accidental file-drop navigation away from the app window
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!targetUrl.startsWith('app://bundle/')) {
+      event.preventDefault();
+    }
+  });
+
   mainWindow.webContents.on('did-finish-load', async () => {
     if (pendingOpenFilePath) {
       const target = pendingOpenFilePath;
@@ -159,7 +180,7 @@ function createWindow() {
     }
     if (process.env.BURN_INSPECTOR_SMOKE_TEST === '1' || process.argv.includes('--smoke-test')) {
       const info = await mainWindow.webContents.executeJavaScript(
-        '({ title: document.title, origin: location.origin, isSecureContext: window.isSecureContext, hasWebGpu: "gpu" in navigator, hasSampleBtn: Boolean(document.getElementById("btn-sample-sakura")) })'
+        '({ title: document.title, origin: location.origin, isSecureContext: window.isSecureContext, hasWebGpu: "gpu" in navigator, hasVideoEncoder: typeof VideoEncoder !== "undefined" })'
       );
       console.log('SMOKE_TEST_OK:', JSON.stringify(info));
       app.quit();
@@ -171,7 +192,6 @@ function createWindow() {
   });
 }
 
-// Support dragging an image file directly onto the macOS .app icon in Dock / Finder
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
   if (mainWindow && !mainWindow.webContents.isLoading()) {
@@ -179,6 +199,20 @@ app.on('open-file', (event, filePath) => {
   } else {
     pendingOpenFilePath = filePath;
   }
+});
+
+ipcMain.handle('app:probe-fps', async (_event, videoUint8) => {
+  return probeVideoFpsBuffer(Buffer.from(videoUint8));
+});
+
+ipcMain.handle('app:normalize-video', async (_event, videoUint8) => {
+  const res = await normalizeVideoBufferForBrowser(Buffer.from(videoUint8));
+  return res ? Uint8Array.from(res) : null;
+});
+
+ipcMain.handle('app:remux-audio', async (_event, cleanedUint8, origUint8) => {
+  const res = await remuxOriginalAudioBuffers(Buffer.from(cleanedUint8), Buffer.from(origUint8));
+  return res ? Uint8Array.from(res) : null;
 });
 
 app.whenReady().then(() => {

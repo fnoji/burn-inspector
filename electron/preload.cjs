@@ -7,4 +7,13 @@ contextBridge.exposeInMainWorld('electronBridge', {
       callback(payload);
     });
   },
+  probeVideoFps(videoUint8) {
+    return ipcRenderer.invoke('app:probe-fps', videoUint8);
+  },
+  normalizeVideo(videoUint8) {
+    return ipcRenderer.invoke('app:normalize-video', videoUint8);
+  },
+  remuxVideoAudio(cleanedUint8, origUint8) {
+    return ipcRenderer.invoke('app:remux-audio', cleanedUint8, origUint8);
+  },
 });
