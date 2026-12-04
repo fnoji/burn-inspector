@@ -18,21 +18,27 @@ export async function selectSupportedH264Config(width, height, fps, bitrate) {
     throw new Error(`動画サイズ (${width}×${height}) が小さすぎます。`);
   }
 
-  for (const codec of H264_CODEC_CANDIDATES) {
-    const cfg = {
-      codec,
-      width: encW,
-      height: encH,
-      bitrate,
-      framerate: fps,
-      avc: { format: 'avc' },
-      latencyMode: 'realtime', // Disables B-frame reordering so PTS === DTS monotonically
-    };
-    try {
-      const res = await VideoEncoder.isConfigSupported(cfg);
-      if (res.supported) return res.config || cfg;
-    } catch {
-      // Try next profile
+  // latencyMode: 'realtime' makes Chrome's hardware H.264 encoder (VideoToolbox on macOS) ignore the
+  // requested bitrate and settle around 8 Mbps at 720p, which re-introduces macroblocks into the smooth
+  // gradients we just cleaned. 'quality' honours the bitrate, so try it first and keep 'realtime' only
+  // as a fallback for encoders that reject 'quality'. Frame order is still checked in processEntireVideo.
+  for (const latencyMode of ['quality', 'realtime']) {
+    for (const codec of H264_CODEC_CANDIDATES) {
+      const cfg = {
+        codec,
+        width: encW,
+        height: encH,
+        bitrate,
+        framerate: fps,
+        avc: { format: 'avc' },
+        latencyMode,
+      };
+      try {
+        const res = await VideoEncoder.isConfigSupported(cfg);
+        if (res.supported) return res.config || cfg;
+      } catch {
+        // Try next profile
+      }
     }
   }
   throw new Error('利用可能な H.264 (avc1) エンコーダ設定が見つかりませんでした。');
@@ -161,8 +167,15 @@ export async function processEntireVideo({
   const muxer = new Mp4VideoMuxer({ width: encW, height: encH, fps });
 
   let encoderError = null;
+  let lastChunkTimestamp = -Infinity;
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
+      // The muxer writes PTS === DTS, so it needs chunks in presentation order (no B-frame reordering).
+      if (chunk.timestamp < lastChunkTimestamp) {
+        encoderError ??= new Error('エンコーダがフレームを並べ替えて出力しました（Bフレーム）。この環境では MP4 を正しく書き出せません。');
+        return;
+      }
+      lastChunkTimestamp = chunk.timestamp;
       muxer.addEncodedChunk(chunk, meta);
     },
     error: (err) => {
