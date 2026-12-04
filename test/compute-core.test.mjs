@@ -13,6 +13,14 @@ import {
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
 import { normalizeVideoBufferForBrowser } from '../media-helpers.mjs';
+import {
+  compareSemver,
+  checkOllamaMolmoStatus,
+  decodeCocoRleMask,
+  encodeCocoRleMask,
+  parseMolmoGroundingJson,
+  synthesizeMolmoHybridClean,
+} from '../public/molmo3-client.mjs';
 
 test('removes horizontal chromatic stripes while strictly preserving sharp black line art', () => {
   const width = 96;
@@ -238,4 +246,88 @@ test('normalizeVideoBufferForBrowser transcodes 10-bit ProRes .mov into browser-
   assert.equal(probe.streams[0].height, 50);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('COCO RLE encoder/decoder and Molmo 3 grounding parser preserve exact pixel masks and coordinates', () => {
+  const w = 37;
+  const h = 23;
+  const origMask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if ((x >= 4 && x <= 15 && y >= 3 && y <= 18) || (x - 28) * (x - 28) + (y - 11) * (y - 11) <= 25) {
+        origMask[y * w + x] = 255;
+      }
+    }
+  }
+  const rle = encodeCocoRleMask(origMask, w, h);
+  const decoded = decodeCocoRleMask(rle);
+  assert.deepEqual(decoded, origMask);
+
+  const docJson = JSON.stringify({
+    text: '<seg id="1">shirt</seg><points id="2">eyes</points>',
+    type: 'text',
+    multi_modal: [
+      { type: 'segmentation', label: 'shirt', masks: [rle] },
+      { type: 'points', label: 'eyes', coordinates: [{ mm_ix: 0, x: 28.5, y: 11.2, x_norm: 0.77, y_norm: 0.48 }] },
+    ],
+  });
+  const parsed = parseMolmoGroundingJson(docJson);
+  assert.equal(parsed.masks.length, 1);
+  assert.deepEqual(parsed.masks[0], origMask);
+  assert.equal(parsed.points.length, 1);
+  assert.equal(parsed.points[0].x, 28.5);
+});
+
+test('synthesizeMolmoHybridClean applies strong cleanup in segmented regions while shielding protected points', async () => {
+  assert.equal(compareSemver('0.40.19', '0.40.20'), -1);
+  assert.equal(compareSemver('0.40.20', '0.40.20'), 0);
+  assert.equal(compareSemver('0.41.0', '0.40.20'), 1);
+
+  const mockOldStatus = await checkOllamaMolmoStatus('http://127.0.0.1:11434', async (url) => ({
+    ok: true,
+    json: async () => (url.endsWith('/version') ? { version: '0.40.19' } : { models: [] }),
+  }));
+  assert.equal(mockOldStatus.online, true);
+  assert.equal(mockOldStatus.versionSupported, false);
+
+  const mockReadyStatus = await checkOllamaMolmoStatus('http://127.0.0.1:11434', async (url) => ({
+    ok: true,
+    json: async () => (url.endsWith('/version') ? { version: '0.40.20' } : { models: [{ name: 'molmo3:4b' }] }),
+  }));
+  assert.equal(mockReadyStatus.versionSupported, true);
+  assert.equal(mockReadyStatus.recommendedModel, 'molmo3:4b');
+
+  const w = 80;
+  const h = 80;
+  const n = w * h;
+  const orig = new Uint8ClampedArray(n * 4);
+  const gentle = new Uint8ClampedArray(n * 4);
+  const strong = new Uint8ClampedArray(n * 4);
+  const segMask = new Uint8Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    orig[o] = 220; orig[o + 1] = 210; orig[o + 2] = 205; orig[o + 3] = 255;
+    gentle[o] = 220; gentle[o + 1] = 200; gentle[o + 2] = 200; gentle[o + 3] = 255;
+    strong[o] = 180; strong[o + 1] = 180; strong[o + 2] = 180; strong[o + 3] = 255;
+    segMask[i] = 255;
+  }
+
+  const out = synthesizeMolmoHybridClean({
+    origRgba: orig,
+    gentleRgba: gentle,
+    strongRgba: strong,
+    width: w,
+    height: h,
+    segMasks: [segMask],
+    protectPoints: [{ x: 20, y: 20 }],
+    includeOuterBg: false,
+    protectRadius: 16,
+  });
+
+  // Protected center (20, 20) keeps gentle pixel value (220), far away segmented pixel (65, 65) gets strong (180)
+  const protIdx = (20 * w + 20) * 4;
+  const boostIdx = (65 * w + 65) * 4;
+  assert.equal(out.hybridCleanedRgba[protIdx], 220);
+  assert.equal(out.hybridCleanedRgba[boostIdx], 180);
 });

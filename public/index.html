@@ -57,6 +57,10 @@
             <input type="radio" name="view-mode" value="cleaned">
             <span>⑤ 除去結果そのもの（1:1）</span>
           </label>
+          <label class="mode-pill" id="pill-molmo-mask" hidden>
+            <input type="radio" name="view-mode" value="molmo-mask">
+            <span>⑥ AIマスク領域（強除去／保護）</span>
+          </label>
         </div>
 
         <div class="source-switch">
@@ -241,6 +245,81 @@
         </details>
 
         <button type="button" class="btn secondary full-width" id="btn-rerun-clean">現在フレーム/画像に設定を反映</button>
+      </section>
+
+      <section class="panel-card molmo-card" aria-label="Ollama Molmo 3 局所ディープ除去">
+        <div class="card-title-row">
+          <h2>2b. AI局所ディープ除去（Molmo 3）</h2>
+          <button type="button" class="btn subtle small" id="btn-check-ollama">接続確認</button>
+        </div>
+        <p class="panel-desc">
+          ローカルの Ollama（<code>molmo3</code>）で衣装・肌の塗りマスクと目・チーク・文字の保護座標を自動検出し、顔を鈍らせずに頑固な焼けだけを深層除去します。
+        </p>
+
+        <div class="ollama-status-bar" id="ollama-status-bar" role="status">
+          <span class="ollama-dot" id="ollama-dot" aria-hidden="true"></span>
+          <span id="ollama-status-text">Ollama 接続確認中…</span>
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-molmo-sigma">ディープ除去強度（Deep Chroma σ）</label>
+            <output id="out-molmo-sigma" for="rng-molmo-sigma">11.5</output>
+          </div>
+          <input type="range" id="rng-molmo-sigma" min="7.0" max="15.0" step="0.5" value="11.5">
+        </div>
+
+        <div class="field-row">
+          <div class="field-label">
+            <label for="rng-molmo-protect-radius">目・チーク・文字の保護半径</label>
+            <output id="out-molmo-protect-radius" for="rng-molmo-protect-radius">68 px</output>
+          </div>
+          <input type="range" id="rng-molmo-protect-radius" min="20" max="120" step="4" value="68">
+        </div>
+
+        <details class="advanced-details">
+          <summary>Ollama 接続・対象パーツ詳細設定</summary>
+          <div class="details-body">
+            <div class="field-row">
+              <div class="field-label">
+                <label for="inp-ollama-model">使用モデル（v0.40.20+）</label>
+              </div>
+              <input type="text" id="inp-ollama-model" class="native-input" value="molmo3:4b" spellcheck="false">
+            </div>
+
+            <div class="field-row">
+              <div class="field-label">
+                <label for="inp-ollama-url">Ollama ホストURL</label>
+              </div>
+              <input type="url" id="inp-ollama-url" class="native-input" value="http://127.0.0.1:11434" spellcheck="false">
+            </div>
+
+            <label class="check-row" for="chk-molmo-bg">
+              <input type="checkbox" id="chk-molmo-bg" class="visually-hidden" checked>
+              <span>外周連結の背景領域もディープ除去対象に含める</span>
+            </label>
+          </div>
+        </details>
+
+        <div class="molmo-actions">
+          <button type="button" class="btn primary full-width" id="btn-run-molmo" disabled>
+            Molmo 3 で局所ディープ除去を実行
+          </button>
+          <button type="button" class="btn secondary full-width" id="btn-cancel-molmo" hidden>
+            Molmo 3 解析を中断
+          </button>
+          <button type="button" class="btn subtle small full-width" id="btn-reset-molmo" hidden>
+            AIマスクを解除して通常クレンジングに戻す
+          </button>
+        </div>
+
+        <div class="video-progress-box" id="molmo-progress-box" hidden role="region" aria-label="Molmo 3 解析進捗">
+          <div class="field-label">
+            <span id="molmo-progress-label">Molmo 3 推論中…</span>
+          </div>
+          <progress id="molmo-progress" max="2"></progress>
+          <p class="progress-status" id="molmo-progress-status"></p>
+        </div>
       </section>
 
       <section class="panel-card export-card">
