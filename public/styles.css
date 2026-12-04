@@ -836,8 +836,10 @@
     gap: 0.45rem;
   }
 
-  .native-select {
+  .native-select,
+  .native-input {
     width: 100%;
+    box-sizing: border-box;
     padding: 0.42rem 0.6rem;
     border-radius: var(--radius-sm);
     border: 1px solid var(--color-border);
@@ -845,6 +847,47 @@
     color: var(--color-text);
     font-family: inherit;
     font-size: 0.8rem;
+  }
+
+  .card-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .ollama-status-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.42rem 0.6rem;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-subtle);
+    border: 1px solid var(--color-border);
+    font-size: 0.75rem;
+    color: var(--color-muted);
+  }
+
+  .ollama-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--color-muted);
+    flex-shrink: 0;
+  }
+
+  .ollama-dot.ready {
+    background: #22c55e;
+  }
+
+  .ollama-dot.warn {
+    background: #f59e0b;
+  }
+
+  .molmo-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
   }
 
   .section-divider {

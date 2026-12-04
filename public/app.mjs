@@ -2,6 +2,7 @@ import {
   renderZeroFilterLevels,
   renderSineBandingCheck,
   samplePatchMedianRgb,
+  computeBurnMetrics,
   runBilateralCpu,
 } from './compute-core.mjs';
 import {
@@ -9,6 +10,11 @@ import {
   seekVideoToTime,
   waitForVideoMetadata,
 } from './video-processor.mjs';
+import {
+  checkOllamaMolmoStatus,
+  runMolmo3HybridGrounding,
+  synthesizeMolmoHybridClean,
+} from './molmo3-client.mjs';
 
 const els = {
   fileUpload: document.getElementById('file-upload'),
@@ -64,6 +70,24 @@ const els = {
   chkDither: document.getElementById('chk-dither'),
   chkFlattenBg: document.getElementById('chk-flatten-bg'),
   btnRerunClean: document.getElementById('btn-rerun-clean'),
+  pillMolmoMask: document.getElementById('pill-molmo-mask'),
+  btnCheckOllama: document.getElementById('btn-check-ollama'),
+  ollamaDot: document.getElementById('ollama-dot'),
+  ollamaStatusText: document.getElementById('ollama-status-text'),
+  rngMolmoSigma: document.getElementById('rng-molmo-sigma'),
+  outMolmoSigma: document.getElementById('out-molmo-sigma'),
+  rngMolmoProtectRadius: document.getElementById('rng-molmo-protect-radius'),
+  outMolmoProtectRadius: document.getElementById('out-molmo-protect-radius'),
+  inpOllamaModel: document.getElementById('inp-ollama-model'),
+  inpOllamaUrl: document.getElementById('inp-ollama-url'),
+  chkMolmoBg: document.getElementById('chk-molmo-bg'),
+  btnRunMolmo: document.getElementById('btn-run-molmo'),
+  btnCancelMolmo: document.getElementById('btn-cancel-molmo'),
+  btnResetMolmo: document.getElementById('btn-reset-molmo'),
+  molmoProgressBox: document.getElementById('molmo-progress-box'),
+  molmoProgressLabel: document.getElementById('molmo-progress-label'),
+  molmoProgress: document.getElementById('molmo-progress'),
+  molmoProgressStatus: document.getElementById('molmo-progress-status'),
   videoExportBlock: document.getElementById('video-export-block'),
   selVideoBitrate: document.getElementById('sel-video-bitrate'),
   btnExportVideo: document.getElementById('btn-export-video'),
@@ -87,9 +111,17 @@ const state = {
   width: 0,
   height: 0,
   origRgba: null,
+  baseGentleCleanedRgba: null,
   cleanedRgba: null,
   naturalBoostRgba: null,
   isolatedMapRgba: null,
+  molmoMaskRgba: null,
+  molmoStrongRgba: null,
+  molmoGrounding: null,
+  molmoAbort: null,
+  molmoTuneTimer: 0,
+  beforeMetrics: null,
+  baseAfterMetrics: null,
   viewMode: 'levels',
   refRgb: [239, 189, 166],
   probeCoord: null,
@@ -200,21 +232,34 @@ function cleanSingleFrameBatch(rgba, width, height, options) {
   return Promise.resolve(out.cleanedRgba);
 }
 
-function applyComputedBuffers(cleaned, boost, map, beforeMetrics, afterMetrics, statusLabel) {
-  state.cleanedRgba = cleaned;
-  state.naturalBoostRgba = boost;
-  state.isolatedMapRgba = map;
-
+function updateMetricsReadout(beforeMetrics, afterMetrics) {
+  if (!beforeMetrics || !afterMetrics) return;
   const sBefore = beforeMetrics.stripeScore;
   const sAfter = afterMetrics.stripeScore;
   const dropPct = sBefore > 0.01 ? Math.round(((sBefore - sAfter) / sBefore) * 100) : 0;
   els.metricStripe.textContent = `${sBefore.toFixed(2)} → ${sAfter.toFixed(2)} (${dropPct >= 0 ? '-' : '+'}${Math.abs(dropPct)}%)`;
   els.metricChroma.textContent = `${beforeMetrics.chromaStd.toFixed(2)} → ${afterMetrics.chromaStd.toFixed(2)}`;
+}
+
+function applyComputedBuffers(cleaned, boost, map, beforeMetrics, afterMetrics, statusLabel) {
+  state.baseGentleCleanedRgba = cleaned;
+  state.naturalBoostRgba = boost;
+  state.isolatedMapRgba = map;
+  state.beforeMetrics = beforeMetrics;
+  state.baseAfterMetrics = afterMetrics;
+
+  if (state.molmoGrounding && state.molmoStrongRgba) {
+    reapplyMolmoSynthesis();
+  } else {
+    state.cleanedRgba = cleaned;
+    updateMetricsReadout(beforeMetrics, afterMetrics);
+  }
 
   els.engineStatus.textContent = statusLabel;
   els.btnExportCleaned.disabled = false;
   els.btnExportEvidence.disabled = false;
   els.btnExportView.disabled = false;
+  if (els.btnRunMolmo) els.btnRunMolmo.disabled = false;
 
   renderActiveView();
 }
@@ -449,7 +494,8 @@ function renderActiveView() {
     boost: useCleanedSource ? '除去後 色滲み強調' : '色滲み強調',
     map: 'グレー正規化マップ',
     sine: 'サイン波検査',
-    cleaned: '除去後 (After)',
+    cleaned: state.molmoGrounding ? 'Molmo 3 ディープ除去後' : '除去後 (After)',
+    'molmo-mask': 'AIマスク（桃:強除去 / 緑:保護）',
   };
   if (els.afterModeBadge) {
     els.afterModeBadge.textContent = modeBadgeLabels[state.viewMode] || '処理後';
@@ -471,6 +517,8 @@ function renderActiveView() {
       pixels = renderSineBandingCheck(activeSource, w, h, 10);
     } else if (state.viewMode === 'cleaned') {
       pixels = state.cleanedRgba || state.origRgba;
+    } else if (state.viewMode === 'molmo-mask') {
+      pixels = state.molmoMaskRgba || state.origRgba;
     }
   }
 
@@ -529,6 +577,8 @@ function captureCurrentVideoFrame({ runClean = true } = {}) {
   state.height = h;
   state.origRgba = new Uint8ClampedArray(imgData.data);
   if (runClean) {
+    clearMolmoState(false);
+    state.baseGentleCleanedRgba = null;
     state.cleanedRgba = null;
     state.naturalBoostRgba = null;
     state.isolatedMapRgba = null;
@@ -769,7 +819,9 @@ async function loadImageSource(blobOrUrl, nameHint = 'image.png', mimeHint = '')
   state.fileName = nameHint.replace(/\.[^.]+$/, '') || 'image';
   state.width = w;
   state.height = h;
+  clearMolmoState(false);
   state.origRgba = new Uint8ClampedArray(imgData.data);
+  state.baseGentleCleanedRgba = null;
   state.cleanedRgba = null;
   state.naturalBoostRgba = null;
   state.isolatedMapRgba = null;
@@ -1062,6 +1114,185 @@ function syncLabels() {
   els.outPasses.textContent = `${els.rngPasses.value}回`;
   els.outLumaSigma.textContent = Number(els.rngLumaSigma.value).toFixed(1);
   els.outChromaBoost.textContent = `${els.rngChromaBoost.value}x`;
+  if (els.outMolmoSigma) {
+    const sTxt = Number(els.rngMolmoSigma.value).toFixed(1);
+    els.outMolmoSigma.textContent = sTxt;
+    els.rngMolmoSigma.setAttribute('aria-valuetext', `Chroma σ ${sTxt}`);
+  }
+  if (els.outMolmoProtectRadius) {
+    const rTxt = `${els.rngMolmoProtectRadius.value} px`;
+    els.outMolmoProtectRadius.textContent = rTxt;
+    els.rngMolmoProtectRadius.setAttribute('aria-valuetext', rTxt);
+  }
+}
+
+function rgbaToPngBase64(rgba, width, height) {
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  c.getContext('2d').putImageData(new ImageData(rgba, width, height), 0, 0);
+  const dataUrl = c.toDataURL('image/png');
+  return dataUrl.slice(dataUrl.indexOf(',') + 1);
+}
+
+async function refreshOllamaStatus() {
+  if (!els.ollamaStatusText) return;
+  els.ollamaStatusText.textContent = 'Ollama 接続確認中…';
+  els.ollamaDot?.classList.remove('ready', 'warn');
+
+  const status = await checkOllamaMolmoStatus(els.inpOllamaUrl?.value);
+  els.ollamaStatusText.textContent = status.message;
+
+  if (status.online && status.versionSupported && status.molmoModels.length > 0) {
+    els.ollamaDot?.classList.add('ready');
+    if (els.inpOllamaModel && !status.molmoModels.includes(els.inpOllamaModel.value.trim())) {
+      els.inpOllamaModel.value = status.recommendedModel;
+    }
+  } else if (status.online) {
+    els.ollamaDot?.classList.add('warn');
+  }
+}
+
+function clearMolmoState(restoreGentle = false) {
+  if (state.molmoAbort) {
+    state.molmoAbort.abort();
+    state.molmoAbort = null;
+  }
+  state.molmoGrounding = null;
+  state.molmoStrongRgba = null;
+  state.molmoMaskRgba = null;
+
+  if (els.pillMolmoMask) els.pillMolmoMask.hidden = true;
+  if (els.btnResetMolmo) els.btnResetMolmo.hidden = true;
+  if (els.btnCancelMolmo) els.btnCancelMolmo.hidden = true;
+  if (els.molmoProgressBox) els.molmoProgressBox.hidden = true;
+
+  if (state.viewMode === 'molmo-mask') {
+    selectViewModeTab('cleaned');
+  }
+
+  if (restoreGentle && state.baseGentleCleanedRgba) {
+    state.cleanedRgba = state.baseGentleCleanedRgba;
+    updateMetricsReadout(state.beforeMetrics, state.baseAfterMetrics);
+    els.engineStatus.textContent = '通常クレンジングへ復帰';
+    renderActiveView();
+  }
+}
+
+function reapplyMolmoSynthesis() {
+  if (!state.origRgba || !state.baseGentleCleanedRgba || !state.molmoStrongRgba || !state.molmoGrounding) {
+    return null;
+  }
+  const res = synthesizeMolmoHybridClean({
+    origRgba: state.origRgba,
+    gentleRgba: state.baseGentleCleanedRgba,
+    strongRgba: state.molmoStrongRgba,
+    width: state.width,
+    height: state.height,
+    segMasks: state.molmoGrounding.segMasks,
+    fallbackBoostPoints: state.molmoGrounding.fallbackBoostPoints,
+    protectPoints: state.molmoGrounding.protectPoints,
+    includeOuterBg: els.chkMolmoBg ? els.chkMolmoBg.checked : true,
+    protectRadius: Number(els.rngMolmoProtectRadius?.value || 68),
+  });
+
+  state.cleanedRgba = res.hybridCleanedRgba;
+  state.molmoMaskRgba = res.maskOverlayRgba;
+
+  const afterMetrics = computeBurnMetrics(res.hybridCleanedRgba, state.width, state.height);
+  updateMetricsReadout(state.beforeMetrics, afterMetrics);
+  return res;
+}
+
+async function rebuildMolmoStrongAndSynthesize() {
+  if (!state.origRgba || !state.molmoGrounding) return null;
+  const strongRgba = await cleanSingleFrameBatch(
+    new Uint8ClampedArray(state.origRgba),
+    state.width,
+    state.height,
+    {
+      radius: 48,
+      stride: 4,
+      lumaSigma: 7.5,
+      chromaSigma: Number(els.rngMolmoSigma?.value || 11.5),
+      passes: 3,
+      dither: els.chkDither.checked,
+      flattenBg: els.chkMolmoBg ? els.chkMolmoBg.checked : true,
+      bgTolerance: 16,
+    }
+  );
+  state.molmoStrongRgba = strongRgba;
+  const res = reapplyMolmoSynthesis();
+  renderActiveView();
+  return res;
+}
+
+async function runMolmoDeepClean() {
+  if (!state.origRgba || !state.baseGentleCleanedRgba || state.isBatchRunning) return;
+  if (state.molmoAbort) state.molmoAbort.abort();
+
+  const abortCtrl = new AbortController();
+  state.molmoAbort = abortCtrl;
+
+  els.btnRunMolmo.disabled = true;
+  els.btnCancelMolmo.hidden = false;
+  els.molmoProgressBox.hidden = false;
+  els.molmoProgress.removeAttribute('value');
+  els.molmoProgressLabel.textContent = 'Molmo 3 解析準備中…';
+  els.molmoProgressStatus.textContent = '';
+  els.engineStatus.textContent = 'Ollama Molmo 3 推論中…';
+
+  try {
+    const origPngBase64 = rgbaToPngBase64(state.origRgba, state.width, state.height);
+    const residualPngBase64 = state.isolatedMapRgba
+      ? rgbaToPngBase64(state.isolatedMapRgba, state.width, state.height)
+      : null;
+
+    const grounding = await runMolmo3HybridGrounding({
+      hostUrl: els.inpOllamaUrl?.value,
+      model: els.inpOllamaModel?.value.trim() || 'molmo3:4b',
+      origPngBase64,
+      residualPngBase64,
+      signal: abortCtrl.signal,
+      onProgress: ({ step, totalSteps, label }) => {
+        els.molmoProgress.max = totalSteps;
+        els.molmoProgress.value = step - 0.5;
+        els.molmoProgressLabel.textContent = label;
+      },
+    });
+
+    state.molmoGrounding = grounding;
+    els.molmoProgressLabel.textContent = '深層クレンジングと保護マスクを合成中…';
+
+    const synth = await rebuildMolmoStrongAndSynthesize();
+    els.molmoProgress.value = 2;
+    els.pillMolmoMask.hidden = false;
+    els.btnResetMolmo.hidden = false;
+
+    if (state.viewMode === 'levels') {
+      selectViewModeTab('cleaned');
+      renderActiveView();
+    }
+
+    const sec = (grounding.elapsedMs / 1000).toFixed(1);
+    els.molmoProgressLabel.textContent = `ディープ除去完了 (${sec}s)`;
+    els.molmoProgressStatus.textContent = `塗りマスク ${synth.segMaskCount}件・保護点 ${synth.protectPointCount}箇所（強化面積 ${synth.boostedPct}%）`;
+    els.engineStatus.textContent = `Molmo 3 局所ディープ除去 (${sec}s)`;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      els.molmoProgressLabel.textContent = '中断しました';
+      els.molmoProgressStatus.textContent = 'Molmo 3 解析をキャンセルしました';
+      els.engineStatus.textContent = 'Molmo 3 中断';
+    } else {
+      els.molmoProgressLabel.textContent = 'Molmo 3 実行エラー';
+      els.molmoProgressStatus.textContent = err?.message || String(err);
+      els.engineStatus.textContent = 'Molmo 3 エラー';
+    }
+  } finally {
+    state.molmoAbort = null;
+    els.btnRunMolmo.disabled = !state.origRgba;
+    els.btnCancelMolmo.hidden = true;
+  }
 }
 
 function scheduleLiveCompute(delayMs = 45) {
@@ -1374,4 +1605,35 @@ if (window.electronBridge?.onOpenImage) {
   });
 }
 
+els.btnCheckOllama?.addEventListener('click', refreshOllamaStatus);
+els.btnRunMolmo?.addEventListener('click', runMolmoDeepClean);
+els.btnCancelMolmo?.addEventListener('click', () => state.molmoAbort?.abort());
+els.btnResetMolmo?.addEventListener('click', () => clearMolmoState(true));
+
+els.rngMolmoProtectRadius?.addEventListener('input', () => {
+  syncLabels();
+  if (state.molmoGrounding && state.molmoStrongRgba) {
+    reapplyMolmoSynthesis();
+    renderActiveView();
+  }
+});
+
+els.chkMolmoBg?.addEventListener('change', () => {
+  if (state.molmoGrounding) {
+    rebuildMolmoStrongAndSynthesize();
+  }
+});
+
+els.rngMolmoSigma?.addEventListener('input', () => {
+  syncLabels();
+  if (state.molmoGrounding) {
+    if (state.molmoTuneTimer) clearTimeout(state.molmoTuneTimer);
+    state.molmoTuneTimer = setTimeout(() => {
+      state.molmoTuneTimer = 0;
+      rebuildMolmoStrongAndSynthesize();
+    }, 55);
+  }
+});
+
 syncLabels();
+refreshOllamaStatus();
