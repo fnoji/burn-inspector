@@ -12,6 +12,7 @@ import {
   runBilateralCpu,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
+import { resolveQuantizerForBitrate } from '../public/video-processor.mjs';
 import { normalizeVideoBufferForBrowser, remuxOriginalAudioBuffers } from '../media-helpers.mjs';
 import {
   compareSemver,
@@ -396,8 +397,29 @@ test('Mp4VideoMuxer writes nclx colr box when colorSpace metadata is provided', 
     const s = probe.streams[0];
     assert.equal(s.color_range, 'pc');
     assert.equal(s.color_space, 'bt709');
-    assert.equal(s.color_transfer, 'bt709');
+    assert.equal(s.color_transfer, 'iec61966-2-1');
     assert.equal(s.color_primaries, 'bt709');
+
+    // fullRange が未確定（null）の場合は colr ボックスを出力しない
+    const muxerNoRange = new Mp4VideoMuxer({
+      width: 64,
+      height: 64,
+      fps: 24,
+      colorSpace: {
+        primaries: 'bt709',
+        transfer: 'bt709',
+        matrix: 'bt709',
+        fullRange: null,
+      },
+    });
+    for (const pkt of pktJson.packets) {
+      const pos = Number(pkt.pos);
+      const size = Number(pkt.size);
+      const isKey = pkt.flags?.includes('K');
+      muxerNoRange.addRawSample(refBuf.subarray(pos, pos + size), isKey, avcCPayload);
+    }
+    const noRangeBytes = concatBytes(muxerNoRange.finalize());
+    assert.equal(Buffer.from(noRangeBytes).indexOf(Buffer.from('colr')), -1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -460,4 +482,10 @@ test('remuxOriginalAudioBuffers stamps H.264 VUI color metadata onto untagged fu
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('resolveQuantizerForBitrate maps target bitrates to low-QP quantizer presets', () => {
+  assert.equal(resolveQuantizerForBitrate(50_000_000), 10);
+  assert.equal(resolveQuantizerForBitrate(35_000_000), 13);
+  assert.equal(resolveQuantizerForBitrate(20_000_000), 16);
 });

@@ -122,6 +122,7 @@ const COLOR_NAME_TO_CICP = {
   bt470bg: 5,
   smpte170m: 6,
   linear: 8,
+  'iec61966-2-1': 13,
   smpte2084: 16,
   'arib-std-b67': 18,
 };
@@ -159,7 +160,6 @@ async function probeFrameLumaExtrema(videoPath, ffprobeBin) {
 
 function normalizeColorTagName(rawName) {
   if (!rawName || rawName === 'unknown' || rawName === 'reserved') return null;
-  if (rawName === 'iec61966-2-1') return 'bt709';
   return COLOR_NAME_TO_CICP[rawName] ? rawName : null;
 }
 
@@ -266,13 +266,14 @@ export async function remuxOriginalAudioBuffers(cleanedMp4Bytes, origVideoBytes)
     const audioInfo = JSON.parse(stdout);
     const audioCodec = audioInfo?.streams?.[0]?.codec_name;
     const isH264 = colorInfo?.codecName === 'h264';
+    // カラー情報欠落（unknown）またはフルレンジ出力のみ SPS VUI 焼き込みを行い、既存の正常な TV レンジ出力には触れない
+    const shouldStampColor = isH264 && Boolean(colorInfo?.needsColorTag || colorInfo?.isFullRange);
 
-    // 音声もなく、H.264 のカラー情報付与（フルレンジ時の VUI 焼き込み含む）も不要な場合はそのまま返す
-    if (!audioCodec && (!isH264 || (!colorInfo?.needsColorTag && !colorInfo?.isFullRange))) {
+    if (!audioCodec && !shouldStampColor) {
       return null;
     }
 
-    const videoColorArgs = isH264
+    const videoColorArgs = shouldStampColor
       ? [
           '-bsf:v',
           `h264_metadata=video_full_range_flag=${colorInfo.isFullRange ? 1 : 0}:colour_primaries=${colorInfo.cicp.primaries}:transfer_characteristics=${colorInfo.cicp.transfer}:matrix_coefficients=${colorInfo.cicp.matrix}`,

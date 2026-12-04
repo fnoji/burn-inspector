@@ -93,7 +93,7 @@ export class Mp4VideoMuxer {
     }
     if (metadata?.decoderConfig?.colorSpace && !this.colorSpace) {
       const cs = metadata.decoderConfig.colorSpace;
-      if (typeof cs.fullRange === 'boolean' || cs.primaries || cs.transfer || cs.matrix) {
+      if (typeof cs.fullRange === 'boolean') {
         this.colorSpace = { ...cs };
       }
     }
@@ -269,7 +269,7 @@ export class Mp4VideoMuxer {
    * WebCodecs の VideoColorSpace 情報を ISO-BMFF colr ('nclx') ボックスに変換する。
    */
   #buildColr() {
-    if (!this.colorSpace) return null;
+    if (!this.colorSpace || typeof this.colorSpace.fullRange !== 'boolean') return null;
     const nclx = mapColorSpaceToNclx(this.colorSpace);
     const payload = new Uint8Array([
       ...ascii('nclx'),
@@ -344,8 +344,8 @@ const PRIMARIES_TO_CICP = {
 const TRANSFER_TO_CICP = {
   bt709: 1,
   smpte170m: 6,
-  // 動画プレイヤー互換のため sRGB (iec61966-2-1) は BT.709 に正規化する
-  'iec61966-2-1': 1,
+  // エンコーダが明示した sRGB (iec61966-2-1) は ColorSync 等でのガンマ変化を防ぐためそのまま保持する
+  'iec61966-2-1': 13,
   linear: 8,
   pq: 16,
   hlg: 18,
